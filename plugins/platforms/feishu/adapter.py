@@ -89,6 +89,10 @@ try:
     import lark_oapi as lark
     from lark_oapi.api.application.v6 import GetApplicationRequest
     from lark_oapi.api.im.v1 import (
+        CreateChatMembersRequest,
+        CreateChatMembersRequestBody,
+        CreateChatRequest,
+        CreateChatRequestBody,
         CreateFileRequest,
         CreateFileRequestBody,
         CreateImageRequest,
@@ -396,6 +400,7 @@ class FeishuAdapterSettings:
     group_rules: Dict[str, FeishuGroupRule] = field(default_factory=dict)
     allow_bots: str = "none"  # "none" | "mentions" | "all"
     require_mention: bool = True
+    auto_create_chat: bool = False
 
 
 @dataclass
@@ -1587,6 +1592,7 @@ class FeishuAdapter(BasePlatformAdapter):
             require_mention=_to_boolean(
                 extra.get("require_mention", os.getenv("FEISHU_REQUIRE_MENTION", "true"))
             ),
+            auto_create_chat=_to_boolean(extra.get("auto_create_chat", False)),
         )
 
     def _apply_settings(self, settings: FeishuAdapterSettings) -> None:
@@ -1619,6 +1625,10 @@ class FeishuAdapter(BasePlatformAdapter):
         self._ws_ping_timeout = settings.ws_ping_timeout
         self._allow_bots = settings.allow_bots
         self._require_mention = settings.require_mention
+        self._auto_create_chat = settings.auto_create_chat
+        self._private_chat_mapping: Dict[str, str] = {}
+        self._private_chat_mapping_path = get_hermes_home() / "feishu_private_chats.json"
+        self._load_private_chat_mapping()
 
     def _build_event_handler(self) -> Any:
         if EventDispatcherHandler is None:
@@ -3155,6 +3165,128 @@ class FeishuAdapter(BasePlatformAdapter):
         self._webhook_anomaly_counts.pop(remote_ip, None)
 
     # =========================================================================
+    # Auto-create private chat on /new
+    # =========================================================================
+
+    def _load_private_chat_mapping(self) -> None:
+        """Load the user_id → private_chat_id mapping from disk."""
+        path = self._private_chat_mapping_path
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._private_chat_mapping = data
+                    logger.info(
+                        "[Feishu] Loaded %d private chat mappings from %s",
+                        len(data), path,
+                    )
+            except Exception:
+                logger.warning("[Feishu] Failed to load private chat mapping", exc_info=True)
+
+    def _save_private_chat_mapping(self) -> None:
+        """Persist the user_id → private_chat_id mapping to disk."""
+        from utils import atomic_json_write
+        try:
+            atomic_json_write(self._private_chat_mapping_path, self._private_chat_mapping, indent=2)
+            logger.debug("[Feishu] Saved %d private chat mappings", len(self._private_chat_mapping))
+        except Exception:
+            logger.warning("[Feishu] Failed to save private chat mapping", exc_info=True)
+
+    async def _create_private_chat(self, user_open_id: str, user_name: str) -> Optional[str]:
+        """Create a private group chat with the user and bot, returning the chat_id."""
+        if not self._client:
+            logger.warning("[Feishu] Cannot create private chat: client not connected")
+            return None
+        chat_name = f"Hermes - {user_name or user_open_id[:12]}"
+        try:
+            request_body = (
+                CreateChatRequestBody.builder()
+                .name(chat_name)
+                .description(f"Private Hermes session for {user_name or user_open_id}")
+                .chat_type("group")
+                .owner_id(self._bot_open_id)
+                .user_id_list([user_open_id, self._bot_open_id])
+                .build()
+            )
+            request = (
+                CreateChatRequest.builder()
+                .request_body(request_body)
+                .build()
+            )
+            response = await self._run_blocking(self._client.im.v1.chat.create, request)
+            if response and getattr(response, "success", lambda: False)():
+                data = getattr(response, "data", None)
+                chat_id = getattr(data, "chat_id", None) if data else None
+                if chat_id:
+                    logger.info(
+                        "[Feishu] Created private chat %s for user %s",
+                        chat_id, user_open_id,
+                    )
+                    return str(chat_id)
+            code = getattr(response, "code", "unknown")
+            msg = getattr(response, "msg", "create chat failed")
+            logger.warning(
+                "[Feishu] Failed to create private chat for %s: [%s] %s",
+                user_open_id, code, msg,
+            )
+        except Exception:
+            logger.warning(
+                "[Feishu] Exception creating private chat for %s", user_open_id,
+                exc_info=True,
+            )
+        return None
+
+    async def _ensure_private_chat(self, user_open_id: str, user_name: str) -> Optional[str]:
+        """Get or create a private chat for the user. Returns chat_id or None."""
+        # Check existing mapping
+        existing = self._private_chat_mapping.get(user_open_id)
+        if existing:
+            # Verify the chat still exists
+            info = await self.get_chat_info(existing)
+            if info:
+                return existing
+            # Chat no longer exists — remove stale mapping
+            self._private_chat_mapping.pop(user_open_id, None)
+        # Create new chat
+        chat_id = await self._create_private_chat(user_open_id, user_name)
+        if chat_id:
+            self._private_chat_mapping[user_open_id] = chat_id
+            self._save_private_chat_mapping()
+        return chat_id
+
+    async def _handle_auto_new_chat(
+        self,
+        user_open_id: str,
+        user_name: str,
+        original_chat_id: str,
+    ) -> None:
+        """Handle /new when auto_create_chat is enabled: create private chat and notify."""
+        private_chat_id = await self._ensure_private_chat(user_open_id, user_name)
+        if not private_chat_id:
+            logger.warning(
+                "[Feishu] auto_create_chat: failed to create private chat for %s",
+                user_open_id,
+            )
+            await self.send(
+                chat_id=original_chat_id,
+                content="❌ 创建私聊会话失败，请检查飞书应用权限（需要 im:chat:create 和 im:chat.members）",
+            )
+            return
+        # Send welcome message to the new private chat
+        welcome = (
+            "👋 你好！这是一个专属的独立会话窗口。\n\n"
+            "从这里开始，每次对话都是独立的，"
+            "互不干扰。\n\n"
+            "使用 `/new` 可以创建新的会话群。"
+        )
+        await self.send(chat_id=private_chat_id, content=welcome)
+        # Notify user in original chat
+        await self.send(
+            chat_id=original_chat_id,
+            content=f"✅ 已创建专属会话：{user_name} 的独立聊天窗口\n💬 请查看左侧新群 `Hermes - {user_name}`",
+        )
+
+    # =========================================================================
     # Inbound processing pipeline
     # =========================================================================
 
@@ -3227,6 +3359,28 @@ class FeishuAdapter(BasePlatformAdapter):
         chat_id = getattr(message, "chat_id", "") or ""
         chat_info = await self.get_chat_info(chat_id)
         sender_profile = await self._resolve_sender_profile(sender_id, is_bot=is_bot)
+
+        # Auto-create private chat on /new command
+        if (
+            self._auto_create_chat
+            and inbound_type == MessageType.COMMAND
+            and text.strip().lower().startswith("/new")
+        ):
+            user_open_id = sender_profile.get("user_id_alt") or sender_profile.get("user_id") or sender_primary
+            user_name = sender_profile.get("user_name", "") or "User"
+            logger.info(
+                "[Feishu] auto_create_chat: handling /new for user %s in chat %s",
+                user_open_id, chat_id,
+            )
+            # Don't create a private chat if we're already in one
+            existing_chat_type = self._resolve_source_chat_type(chat_info=chat_info, event_chat_type=chat_type)
+            chat_info_raw = await self.get_chat_info(chat_id)
+            chat_name = chat_info_raw.get("name", "")
+            if existing_chat_type != "dm" and not chat_name.startswith("Hermes - "):
+                await self._handle_auto_new_chat(user_open_id, user_name, chat_id)
+                return
+            # Fall through to normal /new handling if already in a private chat
+
         source = self.build_source(
             chat_id=chat_id,
             chat_name=chat_info.get("name") or chat_id or "Feishu Chat",
